@@ -274,6 +274,7 @@ class SpmdTrainer(Module):
         self._is_initialized: bool = False
         self._scale_up_requested: bool = False
         self._elastic_wait_event_type: Optional[str] = None
+        self._eval_skip_reasons: dict[str, Optional[str]] = {}
         self._maybe_record_event(measurement.Event.START_ACCELERATOR_INIT)
 
         if cfg.model.dtype is None:
@@ -384,12 +385,15 @@ class SpmdTrainer(Module):
                     maybe_set_config(
                         evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
                     )
-                self._evalers[evaler_name] = self._add_child(
-                    evaler_name,
-                    evaler_cfg,
-                    model=self.model,
-                    model_param_partition_specs=model_param_partition_specs,
-                )
+                with elastic_utils.eval_input_mesh(self, evaler_cfg) as chunked:
+                    evaler = self._add_child(
+                        evaler_name,
+                        evaler_cfg,
+                        model=self.model,
+                        model_param_partition_specs=model_param_partition_specs,
+                    )
+                    evaler._elastic_chunked_input = chunked
+                    self._evalers[evaler_name] = evaler
         self._maybe_record_event(measurement.Event.END_ACCELERATOR_INIT)
         self._record_slice_counts()
 
@@ -1253,6 +1257,23 @@ class SpmdTrainer(Module):
         # which should be okay.
         prng_key = self._trainer_state.prng_key
         for evaler_name, evaler in self._evalers.items():
+            # Skipped evals are dropped, not deferred, including forced evals at max_step.
+            # _run_eval runs every step, so log only when an evaler's skip state changes.
+            skip_reason = elastic_utils.eval_skip_reason(self, evaler)
+            if skip_reason != self._eval_skip_reasons.get(evaler_name):
+                if skip_reason:
+                    logging.warning(
+                        "[ELASTIC] Skipping evaler %s from step %s: %s.",
+                        evaler_name,
+                        self.step,
+                        skip_reason,
+                    )
+                else:
+                    logging.info("[ELASTIC] Resuming evaler %s at step %s.", evaler_name, self.step)
+                self._eval_skip_reasons[evaler_name] = skip_reason
+            if skip_reason:
+                evaler_summaries[evaler_name] = None
+                continue
             prng_key, summaries, _ = evaler.eval_step(
                 self.step,
                 prng_key=prng_key,

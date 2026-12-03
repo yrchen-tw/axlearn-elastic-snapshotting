@@ -17,7 +17,7 @@ from jax import numpy as jnp
 from jax.experimental.pjit import pjit
 from jax.sharding import PartitionSpec
 
-from axlearn.common import flax_struct, input_base, summary_writer, utils
+from axlearn.common import elastic_utils, flax_struct, input_base, summary_writer, utils
 from axlearn.common.base_model import BaseModel
 from axlearn.common.config import (
     REQUIRED,
@@ -683,7 +683,9 @@ class SpmdEvaler(Module):
         forward_outputs = None
         stop_trace_iter = None
         eval_input_iter = iter(self.input.dataset())
-        for batch_ix, input_batch in enumerate(self.input.batches(eval_input_iter)):
+        for batch_ix, input_batch in enumerate(
+            elastic_utils.eval_batches(self, self.input.batches(eval_input_iter))
+        ):
             logging.log_first_n(logging.INFO, "Evaler input_batch=%s", 3, utils.shapes(input_batch))
 
             if batch_ix == stop_trace_iter:
