@@ -17,7 +17,7 @@ from jax import numpy as jnp
 from jax.experimental.pjit import pjit
 from jax.sharding import PartitionSpec
 
-from axlearn.common import flax_struct, input_base, summary_writer, utils
+from axlearn.common import elastic_utils, flax_struct, input_base, summary_writer, utils
 from axlearn.common.base_model import BaseModel
 from axlearn.common.config import (
     REQUIRED,
@@ -164,6 +164,16 @@ class BaseMetricCalculator(Module):
         """
         raise NotImplementedError(type(self))
 
+    def elastic_masked_fill_safe(self) -> bool:
+        """Whether eval examples masked by `live_targets=0` / `target_labels=-1` cannot affect
+        any of this calculator's summaries.
+
+        Elastic training on an active slice count that does not divide the total slice count
+        fills the last eval batch with such masked examples (see `elastic_utils.eval_batches`).
+        Evalers whose calculator does not opt in are skipped in that case instead.
+        """
+        return False
+
     def _pjit(self, fn: Callable) -> Callable:
         """Compiles `fn` to run on the device mesh.
 
@@ -296,6 +306,15 @@ class ModelSummaryAccumulator(BaseMetricCalculator):
         )
         self._metric_accumulator = None
         self._jit_forward = self._pjit(self._forward_in_pjit)
+
+    def elastic_masked_fill_safe(self) -> bool:
+        """Opts in only for this exact class calling `model.forward`.
+
+        Model loss summaries are weighted by live targets (e.g. `causal_lm._infer_live_targets`).
+        Subclasses compute other metrics and other model methods may ignore live targets, so
+        they must opt in explicitly.
+        """
+        return type(self) is ModelSummaryAccumulator and self.config.model_method == "forward"
 
     def init_state(self, *, prng_key: Tensor, model_params: NestedTensor) -> NestedTensor:
         cfg = self.config
@@ -683,7 +702,9 @@ class SpmdEvaler(Module):
         forward_outputs = None
         stop_trace_iter = None
         eval_input_iter = iter(self.input.dataset())
-        for batch_ix, input_batch in enumerate(self.input.batches(eval_input_iter)):
+        for batch_ix, input_batch in enumerate(
+            elastic_utils.eval_batches(self, self.input.batches(eval_input_iter))
+        ):
             logging.log_first_n(logging.INFO, "Evaler input_batch=%s", 3, utils.shapes(input_batch))
 
             if batch_ix == stop_trace_iter:
