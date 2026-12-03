@@ -25,9 +25,10 @@ if "xla_force_host_platform_device_count" not in os.environ.get("XLA_FLAGS", "")
 from axlearn.common import elastic_utils, layers, learner, optimizers, param_init
 from axlearn.common.base_model import BaseModel
 from axlearn.common.config import REQUIRED, Required, config_class, config_for_function
-from axlearn.common.evaler import SpmdEvaler
+from axlearn.common.evaler import GlobalMetricCalculator, PredictionOutputs, SpmdEvaler
 from axlearn.common.input_base import Input
-from axlearn.common.input_dispatch import SpmdInputDispatcher
+from axlearn.common.input_dispatch import InputDispatcher, SpmdInputDispatcher
+from axlearn.common.metrics import WeightedSummary
 from axlearn.common.module import Module
 from axlearn.common.trainer import SpmdTrainer
 from axlearn.common.utils import NestedTensor
@@ -47,7 +48,8 @@ class _DummyNumpyInput(Input):
         batch_size = self.input_dispatcher.feed_logical_batch_size
         for i in range(cfg.num_batches):
             x = np.full((batch_size, cfg.feature_dim), float(i + 1), dtype=np.float32)
-            yield {"x": x}
+            valid = np.ones((batch_size,), dtype=np.float32)
+            yield {"x": x, "valid": valid}
 
 
 class _DummyModel(BaseModel):
@@ -72,9 +74,28 @@ class _DummyModel(BaseModel):
     # pylint: disable-next=arguments-differ
     def forward(self, input_batch: NestedTensor):
         pred = self.fc(input_batch["x"])
-        loss = jnp.mean(pred**2)
-        self.add_summary("loss", loss)
+        per_example = jnp.mean(pred**2, axis=-1)
+        valid = input_batch.get("valid", jnp.ones_like(per_example))
+        weight = jnp.sum(valid)
+        loss = jnp.sum(per_example * valid) / jnp.maximum(weight, 1.0)
+        self.add_summary("loss", WeightedSummary(loss, weight))
         return loss, {}
+
+    # pylint: disable-next=arguments-differ
+    def predict(self, input_batch: NestedTensor):
+        return {"pred": self.fc(input_batch["x"])}
+
+
+class _DummyGlobalMetricCalculator(GlobalMetricCalculator):
+    """Minimal GlobalMetricCalculator verifying stacked/reshaped eval outputs on degraded meshes."""
+
+    def _calculate_metrics(self, outputs: PredictionOutputs):
+        pred = outputs.predict_outputs["pred"]
+        valid = outputs.input_batch["valid"]
+        per_example = jnp.mean(pred**2, axis=-1)
+        weight = jnp.sum(valid)
+        mean = jnp.sum(per_example * valid) / jnp.maximum(weight, 1.0)
+        return {"global_loss": WeightedSummary(mean, weight)}
 
 
 class _FakeElasticManager:
@@ -281,6 +302,128 @@ class ElasticUtilsTest(absltest.TestCase):
                     dispatcher = disp_cfg.instantiate(parent=None)
                     self.assertEqual(dispatcher.feed_logical_batch_size, len(devices))
 
+    def test_eval_input_mesh_chunks_and_falls_back(self):
+        devices = jax.devices()
+        if len(devices) < 8 or len(devices) % 8 != 0:
+            self.skipTest(f"Requires a multiple of 8 devices, got {len(devices)}.")
+        per_slice = len(devices) // 8
+        slice_to_devices = {i: devices[i * per_slice : (i + 1) * per_slice] for i in range(8)}
+        cfg = types.SimpleNamespace(
+            mesh_shape=(-1, per_slice),
+            mesh_axis_names=("data", "fsdp"),
+        )
+        mgr = types.SimpleNamespace(
+            active_slice_count=7,
+            total_slice_count=8,
+            slice_to_devices=slice_to_devices,
+        )
+        trainer = types.SimpleNamespace(_elastic_manager=mgr, _config=cfg)
+
+        # Chunkable SpmdInputDispatcher -> enters 1-slice mesh and divides batch by total slices.
+        chunkable_cfg = SpmdEvaler.default_config().set(
+            input=_DummyNumpyInput.default_config().set(
+                input_dispatcher=SpmdInputDispatcher.default_config().set(
+                    name="eval_dispatcher",
+                    global_logical_batch_size=len(devices),
+                    partition_spec=PartitionSpec(("data", "fsdp")),
+                )
+            )
+        )
+        with elastic_utils.eval_input_mesh(trainer, chunkable_cfg) as chunked:
+            self.assertTrue(chunked)
+            self.assertEqual(
+                chunkable_cfg.input.input_dispatcher.global_logical_batch_size, per_slice
+            )
+            dispatcher = chunkable_cfg.input.input_dispatcher.instantiate(parent=None)
+            self.assertEqual(dispatcher.feed_logical_batch_size, per_slice)
+
+        # Unchunkable InputDispatcher -> falls back to full_mesh() without mutating batch size.
+        legacy_cfg = SpmdEvaler.default_config().set(
+            input=_DummyNumpyInput.default_config().set(
+                input_dispatcher=InputDispatcher.default_config().set(
+                    name="legacy_dispatcher",
+                    global_logical_batch_size=len(devices),
+                )
+            )
+        )
+        with elastic_utils.eval_input_mesh(trainer, legacy_cfg) as chunked:
+            self.assertFalse(chunked)
+            self.assertEqual(
+                legacy_cfg.input.input_dispatcher.global_logical_batch_size, len(devices)
+            )
+
+        # Non-divisible global_logical_batch_size -> falls back without mutating batch size.
+        non_div_cfg = SpmdEvaler.default_config().set(
+            input=_DummyNumpyInput.default_config().set(
+                input_dispatcher=SpmdInputDispatcher.default_config().set(
+                    name="non_div_dispatcher",
+                    global_logical_batch_size=len(devices) + 1,
+                    partition_spec=PartitionSpec(("data", "fsdp")),
+                )
+            )
+        )
+        with elastic_utils.eval_input_mesh(trainer, non_div_cfg) as chunked:
+            self.assertFalse(chunked)
+            self.assertEqual(
+                non_div_cfg.input.input_dispatcher.global_logical_batch_size, len(devices) + 1
+            )
+
+    def test_eval_batches_assembles_and_pads_with_pad_example_fn(self):
+        devices = jax.devices()
+        if len(devices) < 8 or len(devices) % 8 != 0:
+            self.skipTest(f"Requires a multiple of 8 devices, got {len(devices)}.")
+        per_slice = len(devices) // 8
+        slice_to_devices = {i: devices[i * per_slice : (i + 1) * per_slice] for i in range(8)}
+        fake_mgr = _FakeElasticManager(slice_to_devices, active=set(range(7)))
+        degraded_devs = np.array(fake_mgr.active_devices).reshape(7, per_slice)
+
+        def _custom_pad_example_fn(element_spec):
+            import tensorflow as tf  # pylint: disable=import-outside-toplevel
+
+            return {
+                "x": tf.zeros(element_spec["x"].shape, dtype=element_spec["x"].dtype),
+                "label": tf.fill(
+                    element_spec["label"].shape, tf.cast(-1, element_spec["label"].dtype)
+                ),
+            }
+
+        evaler = types.SimpleNamespace(
+            _elastic_chunked_input=True,
+            parent=types.SimpleNamespace(_elastic_manager=fake_mgr),
+            input=types.SimpleNamespace(
+                config=types.SimpleNamespace(
+                    batcher=types.SimpleNamespace(pad_example_fn=_custom_pad_example_fn)
+                )
+            ),
+        )
+        # 9 chunks on 7 active slices -> batch 0 has 7 real chunks; batch 1 has 2 real + 5 pad chunks.
+        raw_chunks = [
+            {
+                "x": np.full((2, 3), float(i + 1), dtype=np.float32),
+                "label": np.full((2,), i, dtype=np.int32),
+            }
+            for i in range(9)
+        ]
+        with jax.sharding.Mesh(degraded_devs, ("data", "fsdp")):
+            assembled = list(elastic_utils.eval_batches(evaler, iter(raw_chunks)))
+            exact = list(elastic_utils.eval_batches(evaler, iter(raw_chunks[:7])))
+            empty = list(elastic_utils.eval_batches(evaler, iter([])))
+
+        self.assertLen(assembled, 2)
+        self.assertEqual(assembled[0]["x"].shape, (14, 3))
+        self.assertEqual(assembled[1]["x"].shape, (14, 3))
+        np.testing.assert_array_equal(
+            assembled[0]["label"], np.repeat(np.arange(7, dtype=np.int32), 2)
+        )
+        np.testing.assert_array_equal(
+            assembled[1]["label"],
+            np.array([7, 7, 8, 8] + [-1] * 10, dtype=np.int32),
+        )
+        np.testing.assert_array_equal(assembled[1]["x"][4:], np.zeros((10, 3), dtype=np.float32))
+        self.assertLen(exact, 1)
+        np.testing.assert_array_equal(exact[0]["label"], assembled[0]["label"])
+        self.assertEmpty(empty)
+
     def test_spmd_trainer_degraded_cold_start_and_scale_up_eval(self):
         devices = jax.devices()
         if len(devices) < 8 or len(devices) % 8 != 0:
@@ -289,13 +432,18 @@ class ElasticUtilsTest(absltest.TestCase):
         slice_to_devices = {i: devices[i * per_slice : (i + 1) * per_slice] for i in range(8)}
         fake_mgr = _FakeElasticManager(slice_to_devices, active=set(range(7)))
 
-        def _make_input():
-            return _DummyNumpyInput.default_config().set(
-                num_batches=2,
-                input_dispatcher=SpmdInputDispatcher.default_config().set(
+        def _make_input(*, num_batches: int = 9, use_legacy_dispatcher: bool = False):
+            disp = (
+                InputDispatcher.default_config().set(global_logical_batch_size=len(devices))
+                if use_legacy_dispatcher
+                else SpmdInputDispatcher.default_config().set(
                     global_logical_batch_size=len(devices),
                     partition_spec=PartitionSpec(("data", "fsdp")),
-                ),
+                )
+            )
+            return _DummyNumpyInput.default_config().set(
+                num_batches=num_batches,
+                input_dispatcher=disp,
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -313,7 +461,7 @@ class ElasticUtilsTest(absltest.TestCase):
                     dtype=jnp.float32,
                     param_init=param_init.DefaultInitializer.default_config(),
                 ),
-                input=_make_input(),
+                input=_make_input(num_batches=2),
                 learner=learner.Learner.default_config().set(
                     optimizer=config_for_function(optimizers.sgd_optimizer).set(
                         learning_rate=0.1,
@@ -323,42 +471,158 @@ class ElasticUtilsTest(absltest.TestCase):
                     ),
                 ),
                 evalers=dict(
-                    eval_dummy=SpmdEvaler.default_config().set(input=_make_input()),
+                    eval_chunked=SpmdEvaler.default_config().set(input=_make_input(num_batches=9)),
+                    eval_legacy=SpmdEvaler.default_config().set(
+                        input=_make_input(num_batches=2, use_legacy_dispatcher=True)
+                    ),
                 ),
                 max_step=2,
             )
 
-            # 1. Cold start on 7-of-8 slices succeeds despite power-of-two eval batch.
+            # 1. Cold start on 7-of-8 slices succeeds: SpmdInputDispatcher evaler is chunked,
+            # while legacy InputDispatcher evaler falls back to full_mesh().
             with mock.patch.object(elastic_utils, "create_manager", return_value=fake_mgr):
                 trainer: SpmdTrainer = cfg.instantiate(parent=None)
             self.assertEqual(trainer._mesh.size, 7 * per_slice)
             self.assertTrue(elastic_utils.is_degraded(trainer))
-            self.assertIn("eval_dummy", trainer._evalers)
+            self.assertTrue(trainer._evalers["eval_chunked"]._elastic_chunked_input)
+            self.assertFalse(trainer._evalers["eval_legacy"]._elastic_chunked_input)
+            self.assertEqual(
+                trainer._evalers["eval_chunked"].input.input_dispatcher.feed_logical_batch_size,
+                per_slice,
+            )
 
-            # 2. While degraded (7/8), _run_eval skips eval and returns None per evaler.
+            # 2. While degraded (7/8, slices 0..6), eval_chunked runs end-to-end (including
+            # remainder padding for 9 chunks over 7 slices), while eval_legacy is skipped.
             with trainer.mesh():
                 trainer.init(jax.random.PRNGKey(0))
                 trainer._step = 1
-                with mock.patch.object(
-                    trainer._evalers["eval_dummy"],
-                    "eval_step",
-                    wraps=trainer._evalers["eval_dummy"].eval_step,
-                ) as mock_eval_step:
-                    degraded_summaries = trainer._run_eval(force_runs={"eval_dummy"})
-                self.assertEqual(degraded_summaries, {"eval_dummy": None})
-                mock_eval_step.assert_not_called()
+                summaries_7a = trainer._run_eval(force_runs={"eval_chunked", "eval_legacy"})
+            self.assertIsNotNone(summaries_7a["eval_chunked"])
+            self.assertIn("loss", summaries_7a["eval_chunked"])
+            self.assertIsNone(summaries_7a["eval_legacy"])
+            loss_7a = float(summaries_7a["eval_chunked"]["loss"].mean)
+            weight_7a = float(summaries_7a["eval_chunked"]["loss"].weight)
+            self.assertEqual(weight_7a, 9.0 * per_slice)
 
-            # 3. After scale-up to 8/8 slices, _run_eval executes eval and returns summaries.
+            # 3. Further degrade to 6/8 slices: eval_chunked still runs with identical metrics.
+            fake_mgr.active_slice_indices = frozenset(range(6))
+            elastic_utils.reconfigure_mesh(trainer, fake_mgr.active_devices)
+            with trainer.mesh():
+                trainer.init(jax.random.PRNGKey(0))
+                trainer._step = 2
+                summaries_6 = trainer._run_eval(force_runs={"eval_chunked", "eval_legacy"})
+            self.assertIsNotNone(summaries_6["eval_chunked"])
+            self.assertIsNone(summaries_6["eval_legacy"])
+            self.assertAlmostEqual(
+                float(summaries_6["eval_chunked"]["loss"].mean), loss_7a, places=5
+            )
+            self.assertEqual(float(summaries_6["eval_chunked"]["loss"].weight), 9.0 * per_slice)
+
+            # 4. Scale up to 8/8 slices: BOTH eval_chunked and eval_legacy execute, and
+            # eval_chunked produces the exact same weighted loss as degraded 7/8 and 6/8 runs.
             fake_mgr.active_slice_indices = frozenset(range(8))
             elastic_utils.reconfigure_mesh(trainer, fake_mgr.active_devices)
             self.assertEqual(trainer._mesh.size, 8 * per_slice)
             self.assertFalse(elastic_utils.is_degraded(trainer))
             with trainer.mesh():
                 trainer.init(jax.random.PRNGKey(0))
+                trainer._step = 3
+                summaries_8 = trainer._run_eval(force_runs={"eval_chunked", "eval_legacy"})
+            self.assertIsNotNone(summaries_8["eval_chunked"])
+            self.assertIsNotNone(summaries_8["eval_legacy"])
+            self.assertAlmostEqual(
+                float(summaries_8["eval_chunked"]["loss"].mean), loss_7a, places=5
+            )
+            self.assertEqual(float(summaries_8["eval_chunked"]["loss"].weight), 9.0 * per_slice)
+
+            # 5. Degrade to a different 7/8 subset (slices 1..7): pjit recompiles cleanly
+            # for the new device mesh and matches 8/8 metrics.
+            fake_mgr.active_slice_indices = frozenset(range(1, 8))
+            elastic_utils.reconfigure_mesh(trainer, fake_mgr.active_devices)
+            with trainer.mesh():
+                trainer.init(jax.random.PRNGKey(0))
+                trainer._step = 4
+                summaries_7b = trainer._run_eval(force_runs={"eval_chunked"})
+            self.assertAlmostEqual(
+                float(summaries_7b["eval_chunked"]["loss"].mean), loss_7a, places=5
+            )
+            self.assertEqual(float(summaries_7b["eval_chunked"]["loss"].weight), 9.0 * per_slice)
+
+    def test_spmd_trainer_global_metric_calculator_degraded_eval(self):
+        devices = jax.devices()
+        if len(devices) < 8 or len(devices) % 8 != 0:
+            self.skipTest(f"Requires a multiple of 8 devices, got {len(devices)}.")
+        per_slice = len(devices) // 8
+        slice_to_devices = {i: devices[i * per_slice : (i + 1) * per_slice] for i in range(8)}
+        fake_mgr = _FakeElasticManager(slice_to_devices, active=set(range(7)))
+
+        def _make_input(*, num_batches: int):
+            return _DummyNumpyInput.default_config().set(
+                num_batches=num_batches,
+                input_dispatcher=SpmdInputDispatcher.default_config().set(
+                    global_logical_batch_size=len(devices),
+                    partition_spec=PartitionSpec(("data", "fsdp")),
+                ),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg = SpmdTrainer.default_config().set(
+                name="elastic_global_eval_trainer",
+                dir=tmp_dir,
+                mesh_axis_names=("data", "fsdp"),
+                mesh_shape=(-1, per_slice),
+                batch_axis_names=("data", "fsdp"),
+                elastic_enabled=True,
+                elastic_min_slice_count=4,
+                model=_DummyModel.default_config().set(
+                    dtype=jnp.float32,
+                    param_init=param_init.DefaultInitializer.default_config(),
+                ),
+                input=_make_input(num_batches=2),
+                learner=learner.Learner.default_config().set(
+                    optimizer=config_for_function(optimizers.sgd_optimizer).set(
+                        learning_rate=0.1,
+                        decouple_weight_decay=True,
+                        momentum=0.0,
+                        weight_decay=0.0,
+                    ),
+                ),
+                evalers=dict(
+                    eval_global=SpmdEvaler.default_config().set(
+                        input=_make_input(num_batches=10),
+                        metric_calculator=_DummyGlobalMetricCalculator.default_config(),
+                    ),
+                ),
+                max_step=2,
+            )
+            with mock.patch.object(elastic_utils, "create_manager", return_value=fake_mgr):
+                trainer: SpmdTrainer = cfg.instantiate(parent=None)
+
+            with trainer.mesh():
+                trainer.init(jax.random.PRNGKey(0))
+                trainer._step = 1
+                summaries_7 = trainer._run_eval(force_runs={"eval_global"})
+
+            fake_mgr.active_slice_indices = frozenset(range(8))
+            elastic_utils.reconfigure_mesh(trainer, fake_mgr.active_devices)
+            with trainer.mesh():
+                trainer.init(jax.random.PRNGKey(0))
                 trainer._step = 2
-                full_summaries = trainer._run_eval(force_runs={"eval_dummy"})
-            self.assertIsNotNone(full_summaries["eval_dummy"])
-            self.assertIn("loss", full_summaries["eval_dummy"])
+                summaries_8 = trainer._run_eval(force_runs={"eval_global"})
+
+            expected_weight = 10.0 * per_slice
+            self.assertEqual(
+                float(summaries_7["eval_global"]["global_loss"].weight), expected_weight
+            )
+            self.assertEqual(
+                float(summaries_8["eval_global"]["global_loss"].weight), expected_weight
+            )
+            self.assertAlmostEqual(
+                float(summaries_7["eval_global"]["global_loss"].mean),
+                float(summaries_8["eval_global"]["global_loss"].mean),
+                places=5,
+            )
 
 
 if __name__ == "__main__":

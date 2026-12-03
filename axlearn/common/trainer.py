@@ -377,21 +377,23 @@ class SpmdTrainer(Module):
             )
             # Create evalers, which depend on model_param_partition_specs.
             self._evalers = {}
-            with elastic_utils.full_mesh(self):
-                for evaler_name, evaler_cfg in cfg.evalers.items():
-                    evaler_cfg.summary_writer.dir = evaler_cfg.summary_writer.dir or os.path.join(
-                        cfg.dir, "summaries", evaler_name
+            for evaler_name, evaler_cfg in cfg.evalers.items():
+                evaler_cfg.summary_writer.dir = evaler_cfg.summary_writer.dir or os.path.join(
+                    cfg.dir, "summaries", evaler_name
+                )
+                if cfg.batch_axis_names is not None:
+                    maybe_set_config(
+                        evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
                     )
-                    if cfg.batch_axis_names is not None:
-                        maybe_set_config(
-                            evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
-                        )
-                    self._evalers[evaler_name] = self._add_child(
+                with elastic_utils.eval_input_mesh(self, evaler_cfg) as chunked:
+                    evaler = self._add_child(
                         evaler_name,
                         evaler_cfg,
                         model=self.model,
                         model_param_partition_specs=model_param_partition_specs,
                     )
+                    evaler._elastic_chunked_input = chunked
+                    self._evalers[evaler_name] = evaler
         self._maybe_record_event(measurement.Event.END_ACCELERATOR_INIT)
         self._record_slice_counts()
 
@@ -1249,23 +1251,27 @@ class SpmdTrainer(Module):
         force_runs: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         """Runs evaluations and returns the corresponding summaries."""
-        if self._evalers and elastic_utils.is_degraded(self):
-            mgr = self._elastic_manager
-            logging.log_every_n_seconds(
-                logging.WARNING,
-                "[ELASTIC] Skipping eval at step %s while degraded (%d/%d slices active).",
-                60,
-                self.step,
-                mgr.active_slice_count,
-                mgr.total_slice_count,
-            )
-            return {evaler_name: None for evaler_name in self._evalers}
         eval_start_time = datetime.datetime.now(datetime.timezone.utc)
         evaler_summaries = {}
         # Note: we will use the same eval key as the training keys of the future step,
         # which should be okay.
         prng_key = self._trainer_state.prng_key
+        degraded = elastic_utils.is_degraded(self)
         for evaler_name, evaler in self._evalers.items():
+            if degraded and not getattr(evaler, "_elastic_chunked_input", False):
+                mgr = self._elastic_manager
+                logging.log_every_n_seconds(
+                    logging.WARNING,
+                    "[ELASTIC] Skipping unchunked evaler %s at step %s while degraded "
+                    "(%d/%d slices active).",
+                    60,
+                    evaler_name,
+                    self.step,
+                    mgr.active_slice_count,
+                    mgr.total_slice_count,
+                )
+                evaler_summaries[evaler_name] = None
+                continue
             prng_key, summaries, _ = evaler.eval_step(
                 self.step,
                 prng_key=prng_key,

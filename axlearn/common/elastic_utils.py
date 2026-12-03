@@ -3,6 +3,9 @@
 # pylint: disable=protected-access
 
 import contextlib
+import itertools
+import math
+from collections.abc import Iterator
 from typing import Any, Optional
 
 import jax
@@ -10,7 +13,7 @@ import numpy as np
 from absl import flags, logging
 from pathwaysutils.elastic import elastic, manager
 
-from axlearn.common import config, gradient_accumulation, measurement, utils
+from axlearn.common import config, gradient_accumulation, input_dispatch, measurement, utils
 
 elastic_manager: Optional[manager.Manager] = None
 
@@ -98,6 +101,107 @@ def full_mesh(trainer: Any) -> Any:
     all_devs = [d for i in sorted(mgr.slice_to_devices) for d in mgr.slice_to_devices[i]]
     devs = utils.create_device_mesh(cfg.mesh_shape, devices=all_devs)
     return jax.sharding.Mesh(devs, cfg.mesh_axis_names)
+
+
+@contextlib.contextmanager
+def eval_input_mesh(trainer: Any, evaler_cfg: Any) -> Iterator[bool]:
+    """Enters a 1-slice mesh for chunkable evalers, or `full_mesh()` as fallback.
+
+    Yields True if the evaler's `SpmdInputDispatcher` was chunked to per-slice batches
+    (enabling eval on degraded slice counts via `eval_batches`), else False.
+    """
+    mgr, cfg = trainer._elastic_manager, trainer._config
+    if mgr is None:
+        yield False
+        return
+    input_cfg = evaler_cfg.input
+    disp = getattr(input_cfg, "input_dispatcher", None)
+    total = mgr.total_slice_count
+    if (
+        jax.process_count() == 1
+        and isinstance(disp, input_dispatch.SpmdInputDispatcher.Config)
+        and total > 0
+        and disp.global_logical_batch_size % total == 0
+    ):
+        per_slice_batch = disp.global_logical_batch_size // total
+        devs = utils.create_device_mesh(cfg.mesh_shape, devices=mgr.slice_to_devices[0])
+        one_slice_mesh = jax.sharding.Mesh(devs, cfg.mesh_axis_names)
+        spec = (
+            disp.partition_spec
+            if isinstance(getattr(disp, "partition_spec", None), jax.sharding.PartitionSpec)
+            else getattr(input_cfg, "partition_spec", None)
+        )
+        with one_slice_mesh:
+            if not isinstance(spec, jax.sharding.PartitionSpec):
+                spec = utils.input_partition_spec()
+            per_slice_partitions = math.prod(
+                one_slice_mesh.shape[axis] for axis in jax.tree.leaves(spec[0])
+            )
+            if (
+                per_slice_batch >= per_slice_partitions
+                and per_slice_batch % per_slice_partitions == 0
+            ):
+                disp.global_logical_batch_size = per_slice_batch
+                yield True
+                return
+    with full_mesh(trainer):
+        yield False
+
+
+def _eval_pad_chunk(evaler: Any, sample_chunk: Any) -> Any:
+    """Builds a single chunk of padding examples matching `sample_chunk`'s shape/dtype."""
+    batcher = getattr(getattr(evaler.input, "config", None), "batcher", None)
+    pad_fn = getattr(batcher, "pad_example_fn", None)
+    if pad_fn is not None:
+        pad_fn = config.maybe_instantiate(pad_fn)
+        try:
+            import tensorflow as tf  # pylint: disable=import-outside-toplevel
+
+            elem_spec = jax.tree.map(
+                lambda x: tf.TensorSpec(shape=x.shape[1:], dtype=tf.as_dtype(x.dtype)),
+                sample_chunk,
+            )
+            pad_ex = jax.tree.map(np.asarray, pad_fn(elem_spec))
+            return jax.tree.map(
+                lambda ex, s: np.broadcast_to(ex[None, ...], s.shape),
+                pad_ex,
+                sample_chunk,
+            )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logging.warning(
+                "[ELASTIC] Falling back to zero eval padding after pad_example_fn failed: %s",
+                e,
+            )
+    return jax.tree.map(np.zeros_like, sample_chunk)
+
+
+def eval_batches(evaler: Any, batches: Any) -> Any:
+    """Combines per-slice eval chunks into active-mesh batches, padding any partial tail."""
+    if not getattr(evaler, "_elastic_chunked_input", False):
+        return batches
+    mgr = getattr(getattr(evaler, "parent", None), "_elastic_manager", None) or get_manager()
+    if mgr is None:
+        return batches
+    mesh = jax._src.mesh.thread_resources.env.physical_mesh
+    if mesh.empty:
+        return batches
+    per_slice = len(mgr.slice_to_devices[0])
+    k = max(1, mesh.size // per_slice)
+    if k == 1:
+        return batches
+
+    def _gen():
+        it = iter(batches)
+        while True:
+            chunks = list(itertools.islice(it, k))
+            if not chunks:
+                break
+            if len(chunks) < k:
+                pad_chunk = _eval_pad_chunk(evaler, chunks[0])
+                chunks.extend([pad_chunk] * (k - len(chunks)))
+            yield jax.tree.map(lambda *a: np.concatenate(a, axis=0), *chunks)
+
+    return _gen()
 
 
 def input_mesh(trainer: Any, input_cfg: Any) -> Any:
