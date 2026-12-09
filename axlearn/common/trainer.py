@@ -154,6 +154,7 @@ class SpmdTrainer(Module):
         elastic_enabled: bool = False
         elastic_min_slice_count: int = -1
         elastic_scale_grad_accumulation: bool = True
+        elastic_max_batch_multiplier: int = 1
         # A dict of evaler names to configs, each name must be non-empty.
         evalers: dict[str, SpmdEvaler.Config] = {}
 
