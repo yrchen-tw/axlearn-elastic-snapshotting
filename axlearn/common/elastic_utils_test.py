@@ -2,6 +2,7 @@
 
 """Tests elastic_utils."""
 
+import contextlib
 import os
 import tempfile
 import types
@@ -100,8 +101,15 @@ class _FakeElasticManager:
     def default_device(self) -> jax.Device:
         return self.slice_to_devices[min(self.active_slice_indices)][0]
 
-    def plan_step_scaling(self, base_grad_accum_steps: int = 0, *, num_devices: int, scale: bool):
-        del scale
+    def plan_step_scaling(
+        self,
+        base_grad_accum_steps: int = 0,
+        *,
+        num_devices: int,
+        scale: bool,
+        max_batch_multiplier: Optional[int] = None,
+    ):
+        del scale, max_batch_multiplier
         slices = max(1, num_devices // len(self.slice_to_devices[0]))
         return (1, base_grad_accum_steps, slices)
 
@@ -137,6 +145,7 @@ class ElasticUtilsTest(absltest.TestCase):
             elastic_init_min_slice_count=-1,
             elastic_init_timeout_secs=180,
             elastic_scale_grad_accumulation=True,
+            elastic_max_batch_multiplier=1,
             checkpointer=types.SimpleNamespace(skip_uncommitted_checkpoint=True),
         )
         fv = types.SimpleNamespace(
@@ -152,7 +161,75 @@ class ElasticUtilsTest(absltest.TestCase):
         self.assertEqual(cfg.elastic_init_min_slice_count, -1)
         self.assertEqual(cfg.elastic_init_timeout_secs, 120)
         self.assertFalse(cfg.elastic_scale_grad_accumulation)
+        self.assertEqual(cfg.elastic_max_batch_multiplier, 1)
         self.assertFalse(cfg.checkpointer.skip_uncommitted_checkpoint)
+
+        fv.elastic_max_batch_multiplier = 0
+        elastic_utils.configure_trainer(cfg, fv)
+        self.assertEqual(cfg.elastic_max_batch_multiplier, 0)
+
+    def test_reconfigure_mesh_max_batch_multiplier(self):
+        devices = jax.devices()
+        live = np.array(devices[:1]).reshape(1, 1)
+
+        def _make_trainer(max_b, mgr):
+            cfg = types.SimpleNamespace(
+                mesh_shape=(1, 1),
+                mesh_axis_names=("data", "fsdp"),
+                elastic_scale_grad_accumulation=True,
+                elastic_max_batch_multiplier=max_b,
+                learner=types.SimpleNamespace(
+                    forward_fn_transformation=types.SimpleNamespace(steps=0)
+                ),
+            )
+            trainer = types.SimpleNamespace(
+                _config=cfg,
+                _elastic_manager=mgr,
+                _mesh=None,
+                _trainer_state_specs={},
+                _compiled_train_steps={},
+                learner=types.SimpleNamespace(_forward_fn_transformation=None),
+                _pjit_train_step=mock.MagicMock(return_value="pjit_step"),
+                mesh=contextlib.nullcontext,
+            )
+            return trainer
+
+        # Default (=1): caps batch multiplier at 1 even when HBM baseline allows 4x.
+        mgr = mock.MagicMock()
+        mgr._slices_for.return_value = 1
+        mgr._max_batch_multiplier = 4
+        mgr._slice_batch_caps = {}
+        mgr.plan_step_scaling.return_value = (1, 2, 2)
+        b, n = elastic_utils.reconfigure_mesh(_make_trainer(1, mgr), live)
+        self.assertEqual((b, n), (1, 2))
+        mgr.plan_step_scaling.assert_called_once_with(
+            0, num_devices=1, scale=True, max_batch_multiplier=1
+        )
+
+        # Opt-in auto (=0): omits max_batch_multiplier so manager uses HBM baseline.
+        mgr.plan_step_scaling.reset_mock()
+        mgr.plan_step_scaling.return_value = (2, 0, 2)
+        b, n = elastic_utils.reconfigure_mesh(_make_trainer(0, mgr), live)
+        self.assertEqual((b, n), (2, 0))
+        mgr.plan_step_scaling.assert_called_once_with(0, num_devices=1, scale=True)
+
+        # Explicit upper bound (>1): respects both HBM baseline and compile_with_backoff caps.
+        mgr.plan_step_scaling.reset_mock()
+        mgr._max_batch_multiplier = 2
+        mgr._slice_batch_caps = {}
+        mgr.plan_step_scaling.return_value = (2, 0, 2)
+        elastic_utils.reconfigure_mesh(_make_trainer(4, mgr), live)
+        mgr.plan_step_scaling.assert_called_once_with(
+            0, num_devices=1, scale=True, max_batch_multiplier=2
+        )
+
+        mgr.plan_step_scaling.reset_mock()
+        mgr._slice_batch_caps = {1: 1}
+        mgr.plan_step_scaling.return_value = (1, 2, 2)
+        elastic_utils.reconfigure_mesh(_make_trainer(4, mgr), live)
+        mgr.plan_step_scaling.assert_called_once_with(
+            0, num_devices=1, scale=True, max_batch_multiplier=1
+        )
 
     def test_create_manager_disabled(self):
         cfg = types.SimpleNamespace(
