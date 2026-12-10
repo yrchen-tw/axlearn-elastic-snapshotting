@@ -44,6 +44,7 @@ def configure_trainer(cfg: Any, fv: flags.FlagValues) -> None:
     cfg.elastic_init_min_slice_count = getattr(fv, "elastic_init_min_slice_count", -1)
     cfg.elastic_init_timeout_secs = getattr(fv, "elastic_init_timeout_secs", 180)
     cfg.elastic_scale_grad_accumulation = fv.elastic_scale_grad_accumulation
+    cfg.elastic_max_batch_multiplier = getattr(fv, "elastic_max_batch_multiplier", 1)
     cfg.checkpointer.skip_uncommitted_checkpoint = False
     if fv.elastic_backup_kind == "snapshot":
         from orbax.checkpoint.experimental.v1.training.pathways import Snapshotter
@@ -522,7 +523,19 @@ def reconfigure_mesh(trainer: Any, live: Any) -> tuple[int, int]:
     with trainer.mesh():
         s0 = getattr(cfg.learner.forward_fn_transformation, "steps", 0) or 0
         sc = cfg.elastic_scale_grad_accumulation
-        b, n, c = mgr.plan_step_scaling(s0, num_devices=live.size, scale=sc) if mgr else (1, s0, 1)
+        if mgr:
+            plan_kw: dict[str, Any] = dict(num_devices=live.size, scale=sc)
+            max_b = getattr(cfg, "elastic_max_batch_multiplier", 1)
+            if max_b > 0:
+                slices_for = getattr(mgr, "_slices_for", None)
+                slices = slices_for(live.size) if callable(slices_for) else None
+                mgr_cap = getattr(mgr, "_slice_batch_caps", {}).get(
+                    slices, getattr(mgr, "_max_batch_multiplier", None)
+                )
+                plan_kw["max_batch_multiplier"] = min(max_b, mgr_cap) if mgr_cap else max_b
+            b, n, c = mgr.plan_step_scaling(s0, **plan_kw)
+        else:
+            b, n, c = (1, s0, 1)
         trainer._elastic_chunks = c if getattr(trainer, "_chunked_input", False) else 1
         acc = gradient_accumulation.MetricAccumulator.default_config()
         xform = gradient_accumulation.with_minibatch_steps(steps=n, metric_accumulator=acc)

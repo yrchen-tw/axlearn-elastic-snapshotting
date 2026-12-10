@@ -132,6 +132,13 @@ flags.DEFINE_enum("elastic_backup_kind", "snapshot", ["snapshot", "checkpoint"],
 flags.DEFINE_integer("elastic_snapshot_every_n_steps", 5, "Snapshot frequency in steps.")
 flags.DEFINE_bool("elastic_snapshot_stage_in_hbm", False, "Stage snapshots in HBM.")
 flags.DEFINE_bool("elastic_scale_grad_accumulation", True, "Scale grad accum when degraded.")
+flags.DEFINE_integer(
+    "elastic_max_batch_multiplier",
+    1,
+    "Upper bound on per-device batch multiplier when degraded "
+    "(1: gradient accumulation only, avoiding host-RAM spikes under pinned_host offload; "
+    "<=0: auto from HBM).",
+)
 
 FLAGS = flags.FLAGS
 
