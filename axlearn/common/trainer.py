@@ -331,7 +331,7 @@ class SpmdTrainer(Module):
                 xsc_check_policy = maybe_instantiate(cfg.xsc_check_policy)
         self._xsc_check_policy: Optional[Callable[[int], bool]] = xsc_check_policy
         self._compiled_train_step: Optional[jax.stages.Compiled] = None
-        self._compiled_train_steps: dict[tuple[int, ...], jax.stages.Compiled] = {}
+        self._compiled_train_steps: dict[tuple[Any, ...], jax.stages.Compiled] = {}
 
         # Create all children within the mesh context so that utils.input_partition_spec() works
         # properly.
@@ -1168,7 +1168,7 @@ class SpmdTrainer(Module):
             compiled = self._compiled_train_step = self.compile_train_step(
                 trainer_state=trainer_state, input_batch=input_batch, compiler_options=options
             )
-            self._compiled_train_steps[tuple(d.id for d in self._mesh.devices.flat)] = compiled
+            self._compiled_train_steps[elastic_utils.compiled_train_step_key(self)] = compiled
             self._maybe_record_event(
                 measurement.Event.END_CUSTOM_BADPUT_EVENT,
                 custom_badput_event_type="COMPILATION_NO_XSC",

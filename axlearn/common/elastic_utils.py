@@ -124,6 +124,24 @@ def next_batch(trainer: Any, it: Any, *, specs: Any = None) -> Any:
     return jax.tree.map(lambda *a: np.concatenate(a), *[next(it) for _ in range(k)])
 
 
+def compiled_train_step_key(trainer: Any, devices: Any = None) -> tuple[Any, ...]:
+    """Cache key for ``SpmdTrainer._compiled_train_steps``.
+
+    Includes both the ordered device IDs and the active elastic step plan
+    ``(batch_multiplier, minibatch_steps, chunks)`` so an executable cached
+    under an earlier plan (for example GA ``batch=1x, steps=2`` compiled during
+    degraded cold start before ``record_baseline_memory()`` raises
+    ``max_batch``) is never reused when ``plan_step_scaling()`` later selects a
+    different plan on the same device subset.
+    """
+    if devices is None:
+        devices = trainer._mesh.devices
+    return (
+        tuple(d.id for d in devices.flat),
+        getattr(trainer, "_elastic_step_plan", None),
+    )
+
+
 def reconfigure_mesh(trainer: Any, live: Any) -> tuple[int, int]:
     cfg, mgr = trainer._config, trainer._elastic_manager
     if not isinstance(live, np.ndarray):
@@ -146,13 +164,14 @@ def reconfigure_mesh(trainer: Any, live: Any) -> tuple[int, int]:
         else:
             b, n, c = (1, s0, 1)
         trainer._elastic_chunks = c if getattr(trainer, "_chunked_input", False) else 1
+        trainer._elastic_step_plan = (b, n, trainer._elastic_chunks)
         acc = gradient_accumulation.MetricAccumulator.default_config()
         xform = gradient_accumulation.with_minibatch_steps(steps=n, metric_accumulator=acc)
         trainer.learner._forward_fn_transformation = xform if n > 0 else lambda f: f
         specs = trainer._trainer_state_specs
         trainer._trainer_state_partition_specs = jax.tree.map(lambda s: s.sharding, specs)
         trainer._compiled_train_step = trainer._compiled_train_steps.get(
-            tuple(d.id for d in live.flat)
+            compiled_train_step_key(trainer, live)
         )
         trainer._jit_train_step = trainer._pjit_train_step()
     return b, n
