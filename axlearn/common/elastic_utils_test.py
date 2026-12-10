@@ -323,6 +323,61 @@ class ElasticUtilsTest(absltest.TestCase):
             0, num_devices=1, scale=True, max_batch_multiplier=1
         )
 
+    def test_compiled_train_steps_cache_key_includes_step_plan(self):
+        devices = jax.devices()
+        live = np.array(devices[:1]).reshape(1, 1)
+        mgr = mock.MagicMock()
+        mgr._slices_for.return_value = 1
+        mgr._max_batch_multiplier = 2
+        mgr._slice_batch_caps = {}
+        cfg = types.SimpleNamespace(
+            mesh_shape=(1, 1),
+            mesh_axis_names=("data", "fsdp"),
+            elastic_scale_grad_accumulation=True,
+            elastic_max_batch_multiplier=0,
+            learner=types.SimpleNamespace(
+                forward_fn_transformation=types.SimpleNamespace(steps=0)
+            ),
+        )
+        trainer = types.SimpleNamespace(
+            _config=cfg,
+            _elastic_manager=mgr,
+            _mesh=None,
+            _chunked_input=True,
+            _trainer_state_specs={},
+            _compiled_train_steps={},
+            learner=types.SimpleNamespace(_forward_fn_transformation=None),
+            _pjit_train_step=mock.MagicMock(return_value="pjit_step"),
+            mesh=contextlib.nullcontext,
+        )
+
+        # Simulate degraded cold start caching GA (batch=1x, steps=2, chunks=6).
+        mgr.plan_step_scaling.return_value = (1, 2, 6)
+        elastic_utils.reconfigure_mesh(trainer, live)
+        self.assertIsNone(trainer._compiled_train_step)
+        ga_key = elastic_utils.compiled_train_step_key(trainer)
+        trainer._compiled_train_steps[ga_key] = "compiled_ga"
+
+        # Same device subset and same step plan hits the cache.
+        elastic_utils.reconfigure_mesh(trainer, live)
+        self.assertEqual(trainer._compiled_train_step, "compiled_ga")
+
+        # Same device subset after record_baseline_memory() raises max_batch to 2x:
+        # must miss cache instead of silently reusing the stale GA executable.
+        mgr.plan_step_scaling.return_value = (2, 0, 6)
+        elastic_utils.reconfigure_mesh(trainer, live)
+        self.assertIsNone(trainer._compiled_train_step)
+        batch2x_key = elastic_utils.compiled_train_step_key(trainer)
+        self.assertNotEqual(batch2x_key, ga_key)
+        trainer._compiled_train_steps[batch2x_key] = "compiled_2x"
+
+        # Both plans coexist cleanly under the same device subset.
+        elastic_utils.reconfigure_mesh(trainer, live)
+        self.assertEqual(trainer._compiled_train_step, "compiled_2x")
+        mgr.plan_step_scaling.return_value = (1, 2, 6)
+        elastic_utils.reconfigure_mesh(trainer, live)
+        self.assertEqual(trainer._compiled_train_step, "compiled_ga")
+
     def test_create_manager_disabled(self):
         cfg = types.SimpleNamespace(
             elastic_enabled=False,
