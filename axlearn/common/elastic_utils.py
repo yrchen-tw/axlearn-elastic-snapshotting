@@ -39,6 +39,8 @@ def available_slice_count() -> Optional[int]:
 
 def configure_trainer(cfg: Any, fv: flags.FlagValues) -> None:
     cfg.elastic_enabled, cfg.elastic_min_slice_count = True, fv.elastic_min_slice_count
+    cfg.elastic_init_min_slice_count = getattr(fv, "elastic_init_min_slice_count", -1)
+    cfg.elastic_init_timeout_secs = getattr(fv, "elastic_init_timeout_secs", 180)
     cfg.elastic_scale_grad_accumulation = fv.elastic_scale_grad_accumulation
     cfg.checkpointer.skip_uncommitted_checkpoint = False
     if fv.elastic_backup_kind == "snapshot":
@@ -50,6 +52,33 @@ def configure_trainer(cfg: Any, fv: flags.FlagValues) -> None:
         snap.copy_device_arrays_for_async_transfer = fv.elastic_snapshot_stage_in_hbm
         cfg.checkpointer.set(replica_axis_index=ax, snapshotter=snap)
         cfg.checkpointer.snapshot_every_n_steps = fv.elastic_snapshot_every_n_steps
+
+
+def create_manager(cfg: Any, *, poll_interval: float | int = 5) -> Optional[manager.Manager]:
+    """Creates the Pathways elastic manager, preferring full slices at startup."""
+    if not cfg.elastic_enabled:
+        return None
+    init_min = cfg.elastic_init_min_slice_count
+    run_min = cfg.elastic_min_slice_count
+    timeout = cfg.elastic_init_timeout_secs
+    can_fallback = (
+        timeout is not None and timeout > 0 and run_min > 0 and (init_min < 1 or init_min > run_min)
+    )
+    try:
+        return manager.Manager(
+            minimum_slice_count=init_min,
+            poll_interval=poll_interval,
+            timeout=timeout if can_fallback else None,
+        )
+    except TimeoutError:
+        logging.warning(
+            "[ELASTIC] Timed out after %ss waiting for init_min_slice_count=%s; "
+            "falling back to elastic_min_slice_count=%s.",
+            timeout,
+            init_min,
+            run_min,
+        )
+        return manager.Manager(minimum_slice_count=run_min, poll_interval=poll_interval)
 
 
 def input_mesh(trainer: Any, input_cfg: Any) -> Any:

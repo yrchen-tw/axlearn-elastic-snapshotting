@@ -153,6 +153,8 @@ class SpmdTrainer(Module):
         checkpointer: BaseCheckpointer.Config = Checkpointer.default_config()
         elastic_enabled: bool = False
         elastic_min_slice_count: int = -1
+        elastic_init_min_slice_count: int = -1
+        elastic_init_timeout_secs: int = 180
         elastic_scale_grad_accumulation: bool = True
         # A dict of evaler names to configs, each name must be non-empty.
         evalers: dict[str, SpmdEvaler.Config] = {}
@@ -306,8 +308,7 @@ class SpmdTrainer(Module):
                 [device.platform for device in local_devices],
             )
         self._step_log("Mesh shape: %s", cfg.mesh_shape)
-        kw = dict(minimum_slice_count=cfg.elastic_min_slice_count, poll_interval=5)
-        self._elastic_manager = mgr = elastic_manager.Manager(**kw) if cfg.elastic_enabled else None
+        self._elastic_manager = mgr = elastic_utils.create_manager(cfg)
         if devices is None:
             devices = utils.create_device_mesh(cfg.mesh_shape, devices=mgr and mgr.active_devices)
         self._mesh = mesh = jax.sharding.Mesh(devices, cfg.mesh_axis_names)

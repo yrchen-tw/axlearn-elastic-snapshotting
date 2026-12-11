@@ -2,6 +2,7 @@
 
 """Tests elastic_utils."""
 
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -32,6 +33,96 @@ class ElasticUtilsTest(absltest.TestCase):
             # A failing health check must not interrupt the elastic recovery.
             mock_elastic.get_active_slice_indices.side_effect = RuntimeError("unreachable")
             self.assertIsNone(elastic_utils.available_slice_count())
+
+    def test_configure_trainer_sets_init_flags(self):
+        cfg = types.SimpleNamespace(
+            elastic_enabled=False,
+            elastic_min_slice_count=-1,
+            elastic_init_min_slice_count=-1,
+            elastic_init_timeout_secs=180,
+            elastic_scale_grad_accumulation=True,
+            checkpointer=types.SimpleNamespace(skip_uncommitted_checkpoint=True),
+        )
+        fv = types.SimpleNamespace(
+            elastic_min_slice_count=4,
+            elastic_init_min_slice_count=-1,
+            elastic_init_timeout_secs=120,
+            elastic_scale_grad_accumulation=False,
+            elastic_backup_kind="checkpoint",
+        )
+        elastic_utils.configure_trainer(cfg, fv)
+        self.assertTrue(cfg.elastic_enabled)
+        self.assertEqual(cfg.elastic_min_slice_count, 4)
+        self.assertEqual(cfg.elastic_init_min_slice_count, -1)
+        self.assertEqual(cfg.elastic_init_timeout_secs, 120)
+        self.assertFalse(cfg.elastic_scale_grad_accumulation)
+        self.assertFalse(cfg.checkpointer.skip_uncommitted_checkpoint)
+
+    def test_create_manager_disabled(self):
+        cfg = types.SimpleNamespace(
+            elastic_enabled=False,
+            elastic_min_slice_count=4,
+            elastic_init_min_slice_count=-1,
+            elastic_init_timeout_secs=180,
+        )
+        self.assertIsNone(elastic_utils.create_manager(cfg))
+
+    def test_create_manager_prefers_full_slices_and_falls_back_on_timeout(self):
+        cfg = types.SimpleNamespace(
+            elastic_enabled=True,
+            elastic_min_slice_count=4,
+            elastic_init_min_slice_count=-1,
+            elastic_init_timeout_secs=180,
+        )
+        full_mgr = mock.MagicMock(name="full_mgr")
+        with mock.patch.object(elastic_utils.manager, "Manager", return_value=full_mgr) as mock_cls:
+            self.assertIs(elastic_utils.create_manager(cfg), full_mgr)
+            mock_cls.assert_called_once_with(minimum_slice_count=-1, poll_interval=5, timeout=180)
+
+        degraded_mgr = mock.MagicMock(name="degraded_mgr")
+        with mock.patch.object(
+            elastic_utils.manager, "Manager", side_effect=[TimeoutError("slow slice"), degraded_mgr]
+        ) as mock_cls:
+            self.assertIs(elastic_utils.create_manager(cfg), degraded_mgr)
+            self.assertEqual(
+                mock_cls.call_args_list,
+                [
+                    mock.call(minimum_slice_count=-1, poll_interval=5, timeout=180),
+                    mock.call(minimum_slice_count=4, poll_interval=5),
+                ],
+            )
+
+    def test_create_manager_no_fallback_when_pr_or_timeout_disabled_or_same_min(self):
+        cases = [
+            # Pause-and-resume (run_min=-1): wait indefinitely for all slices.
+            dict(
+                elastic_min_slice_count=-1,
+                elastic_init_min_slice_count=-1,
+                elastic_init_timeout_secs=180,
+            ),
+            # Fallback explicitly disabled via timeout=0.
+            dict(
+                elastic_min_slice_count=4,
+                elastic_init_min_slice_count=-1,
+                elastic_init_timeout_secs=0,
+            ),
+            # Init threshold already equals runtime threshold.
+            dict(
+                elastic_min_slice_count=4,
+                elastic_init_min_slice_count=4,
+                elastic_init_timeout_secs=180,
+            ),
+        ]
+        for kwargs in cases:
+            cfg = types.SimpleNamespace(elastic_enabled=True, **kwargs)
+            mgr = mock.MagicMock()
+            with mock.patch.object(elastic_utils.manager, "Manager", return_value=mgr) as mock_cls:
+                self.assertIs(elastic_utils.create_manager(cfg), mgr)
+                mock_cls.assert_called_once_with(
+                    minimum_slice_count=kwargs["elastic_init_min_slice_count"],
+                    poll_interval=5,
+                    timeout=None,
+                )
 
 
 if __name__ == "__main__":
